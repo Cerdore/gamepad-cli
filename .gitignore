@@ -1,0 +1,12 @@
+# Build output
+gamepad-cli
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+
+# OMC state (internal tooling)
+.omc/
