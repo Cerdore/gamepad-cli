@@ -12,6 +12,81 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <signal.h>
+#import <unistd.h>
+
+// MARK: - Private CGS API for space switching
+//
+// macOS provides no public API to switch Mission Control spaces. Synthetic
+// Ctrl+arrow / trackpad swipe events are filtered out by WindowServer's
+// "trusted input only" policy. The only reliable path is the SkyLight /
+// CoreGraphics private connection API, used by AeroSpace, yabai, etc.
+typedef int CGSConnectionID;
+extern CGSConnectionID CGSMainConnectionID(void);
+extern CFArrayRef CGSCopyManagedDisplaySpaces(CGSConnectionID cid);
+extern CGError CGSManagedDisplaySetCurrentSpace(CGSConnectionID cid,
+                                                CFStringRef display,
+                                                uint64_t space);
+
+// direction: -1 = previous space, +1 = next space.
+static void switchSpace(int direction) {
+    CGSConnectionID cid = CGSMainConnectionID();
+    CFArrayRef displays = CGSCopyManagedDisplaySpaces(cid);
+    if (!displays) return;
+
+    for (CFIndex i = 0; i < CFArrayGetCount(displays); i++) {
+        CFDictionaryRef d = (CFDictionaryRef)CFArrayGetValueAtIndex(displays, i);
+        CFStringRef dispID = (CFStringRef)CFDictionaryGetValue(d, CFSTR("Display Identifier"));
+        CFArrayRef spaces  = (CFArrayRef)CFDictionaryGetValue(d, CFSTR("Spaces"));
+        CFDictionaryRef cur = (CFDictionaryRef)CFDictionaryGetValue(d, CFSTR("Current Space"));
+        if (!dispID || !spaces || !cur) continue;
+
+        uint64_t curID = 0;
+        CFNumberRef curNum = (CFNumberRef)CFDictionaryGetValue(cur, CFSTR("ManagedSpaceID"));
+        if (curNum) CFNumberGetValue(curNum, kCFNumberSInt64Type, &curID);
+
+        CFIndex idx = -1;
+        CFIndex count = CFArrayGetCount(spaces);
+        for (CFIndex j = 0; j < count; j++) {
+            CFDictionaryRef sp = (CFDictionaryRef)CFArrayGetValueAtIndex(spaces, j);
+            CFNumberRef idNum = (CFNumberRef)CFDictionaryGetValue(sp, CFSTR("ManagedSpaceID"));
+            uint64_t spID = 0;
+            if (idNum) CFNumberGetValue(idNum, kCFNumberSInt64Type, &spID);
+            if (spID == curID) { idx = j; break; }
+        }
+        if (idx < 0) continue;
+
+        CFIndex target = idx + direction;
+        if (target < 0 || target >= count) continue; // no wrap
+
+        CFDictionaryRef tsp = (CFDictionaryRef)CFArrayGetValueAtIndex(spaces, target);
+        CFNumberRef targetIDNum = (CFNumberRef)CFDictionaryGetValue(tsp, CFSTR("ManagedSpaceID"));
+        uint64_t targetID = 0;
+        if (targetIDNum) CFNumberGetValue(targetIDNum, kCFNumberSInt64Type, &targetID);
+        if (targetID == 0) continue;
+
+        CGSManagedDisplaySetCurrentSpace(cid, dispID, targetID);
+    }
+    CFRelease(displays);
+}
+
+// Launch Mission Control or App Expose via /usr/bin/open. This is the only
+// reliable way to trigger these UIs programmatically on macOS 14+ — synthetic
+// keyboard events (even with HID source + real modifier events) are filtered
+// by WindowServer for Mission Control shortcuts.
+//   frontmostOnly: NO  → Mission Control (all windows, all spaces)
+//                  YES → App Expose (current app's windows only)
+static void launchMissionControl(BOOL frontmostOnly) {
+    NSTask *task = [[NSTask alloc] init];
+    task.launchPath = @"/usr/bin/open";
+    if (frontmostOnly) {
+        task.arguments = @[@"-a", @"Mission Control", @"--args", @"-frontmost"];
+    } else {
+        task.arguments = @[@"-a", @"Mission Control"];
+    }
+    @try { [task launch]; } @catch (NSException *e) {
+        NSLog(@"[gamepad-cli] Mission Control launch failed: %@", e.reason);
+    }
+}
 
 // MARK: - Language / Locale
 
@@ -152,6 +227,71 @@ static void postKeystrokeKeyMods(NSString *key, NSArray<NSString *> *mods) {
 
 static void postKeystrokeV(NSString *key) { postKeystrokeKeyMods(key, nil); }
 
+// Like postKeystrokeKeyMods but ALSO emits real kCGEventFlagsChanged events for
+// every modifier (press modifiers → keystroke → release modifiers). Required
+// for macOS system shortcuts (Mission Control, space switching) that inspect
+// the physical modifier key state, not just the flags on the key event.
+//
+// Two extra ingredients matter for Mission Control specifically:
+//   1. An explicit kCGEventSourceStateHIDSystemState source — makes synthetic
+//      events look like physical HID input.
+//   2. A short usleep between modifier press and the key event — gives the
+//      WindowServer time to register the modifier state before the arrow key
+//      lands. Without it macOS often drops the combo on the floor.
+static void postKeystrokeRealMods(NSString *key, NSArray<NSString *> *mods) {
+    CGKeyCode kc = keyCodeForName(key);
+    if (kc == 0) { NSLog(@"[gamepad-cli] %@: %@", loc(@"未知按键", @"Unknown key"), key); return; }
+    CGEventFlags fullFlags = flagsForModifiers(mods);
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+
+    CGEventFlags cum = 0;
+    for (NSString *m in mods) {
+        CGKeyCode modKC = modifierKeyCode(m);
+        if (modKC == 0) continue;
+        cum |= flagsForModifiers(@[m]);
+        CGEventRef e = CGEventCreateKeyboardEvent(src, modKC, true);
+        if (!e) continue;
+        CGEventSetType(e, kCGEventFlagsChanged);
+        CGEventSetFlags(e, cum);
+        CGEventPost(kCGHIDEventTap, e);
+        CFRelease(e);
+    }
+
+    usleep(15000);
+
+    CGEventRef down = CGEventCreateKeyboardEvent(src, kc, true);
+    if (down) {
+        CGEventSetFlags(down, fullFlags);
+        CGEventPost(kCGHIDEventTap, down);
+        CFRelease(down);
+    }
+
+    usleep(15000);
+
+    CGEventRef up = CGEventCreateKeyboardEvent(src, kc, false);
+    if (up) {
+        CGEventSetFlags(up, fullFlags);
+        CGEventPost(kCGHIDEventTap, up);
+        CFRelease(up);
+    }
+
+    usleep(15000);
+
+    for (NSString *m in mods.reverseObjectEnumerator) {
+        CGKeyCode modKC = modifierKeyCode(m);
+        if (modKC == 0) continue;
+        cum &= ~flagsForModifiers(@[m]);
+        CGEventRef e = CGEventCreateKeyboardEvent(src, modKC, false);
+        if (!e) continue;
+        CGEventSetType(e, kCGEventFlagsChanged);
+        CGEventSetFlags(e, cum);
+        CGEventPost(kCGHIDEventTap, e);
+        CFRelease(e);
+    }
+
+    if (src) CFRelease(src);
+}
+
 static void postKeyEvent(CGKeyCode kc, BOOL keyDown) {
     CGEventRef e = CGEventCreateKeyboardEvent(NULL, kc, keyDown);
     if (!e) return;
@@ -200,6 +340,41 @@ static void postScrollWheel(int32_t dx, int32_t dy) {
     if (!e) return;
     CGEventPost(kCGHIDEventTap, e);
     CFRelease(e);
+}
+
+// Emit a burst of pixel-unit horizontal scroll events that mimics a real
+// trackpad two-finger swipe. Three field tweaks beyond a plain scroll wheel
+// event are needed for the Dock's space-switch handler to pick this up and
+// animate the transition:
+//
+//   field 99  = kCGScrollWheelEventScrollPhase   (began → changed → ended)
+//   field 123 = kCGScrollWheelEventMomentumPhase (kept at 0 / none)
+//   field 88  = kCGScrollWheelEventIsContinuous  (1 = trackpad-style, not wheel-tick)
+//
+// Without field 88 the Dock treats the burst as discrete mouse-wheel ticks
+// and ignores it for space switching, even if phase is set correctly.
+//
+// stepX/stepY: per-frame pixel delta (sign = direction).
+static void postSwipeBurst(int32_t stepX, int32_t stepY) {
+    const int frames = 30;
+    const int64_t kPhaseBegan   = 1;
+    const int64_t kPhaseChanged = 2;
+    const int64_t kPhaseEnded   = 4;
+
+    for (int i = 0; i < frames; i++) {
+        CGEventRef e = CGEventCreateScrollWheelEvent2(
+            NULL, kCGScrollEventUnitPixel, 2, stepY, stepX, 0);
+        if (!e) continue;
+        int64_t phase = (i == 0) ? kPhaseBegan
+                       : (i == frames - 1) ? kPhaseEnded
+                       : kPhaseChanged;
+        CGEventSetIntegerValueField(e, 99,  phase);
+        CGEventSetIntegerValueField(e, 123, 0);
+        CGEventSetIntegerValueField(e, 88,  1); // continuous (trackpad) flag
+        CGEventPost(kCGHIDEventTap, e);
+        CFRelease(e);
+        usleep(6000);
+    }
 }
 
 static void postMouseMoveCGFloat(CGFloat dx, CGFloat dy) {
@@ -255,12 +430,12 @@ static NSString *labelFor(GPButton btn) {
         case GPButtonB:      return loc(@"取消 (Escape)",       @"Cancel (Escape)");
         case GPButtonX:      return loc(@"中断 (Ctrl+C)",       @"Interrupt (Ctrl+C)");
         case GPButtonY:      return loc(@"粘贴 (Cmd+V)",        @"Paste (Cmd+V)");
-        case GPButtonDpadUp:    return loc(@"方向 ↑",            @"Arrow Up");
-        case GPButtonDpadDown:  return loc(@"方向 ↓",            @"Arrow Down");
-        case GPButtonDpadLeft:  return loc(@"方向 ←",            @"Arrow Left");
-        case GPButtonDpadRight: return loc(@"方向 →",            @"Arrow Right");
-        case GPButtonRightShoulder: return loc(@"系统层 (R) / 点按 Shift+Tab", @"System Layer (R) / Tap Shift+Tab");
-        case GPButtonLeftTrigger:   return loc(@"语音 (Option+Ctrl)", @"Voice (Option+Ctrl)");
+        case GPButtonDpadUp:    return loc(@"调度中心 (Mission Control)",  @"Mission Control");
+        case GPButtonDpadDown:  return loc(@"应用窗口 (App Exposé)",  @"App Windows (Exposé)");
+        case GPButtonDpadLeft:  return loc(@"上一桌面",  @"Prev Desktop");
+        case GPButtonDpadRight: return loc(@"下一桌面",  @"Next Desktop");
+        case GPButtonRightShoulder: return loc(@"R (未启用)", @"R (disabled)");
+        case GPButtonLeftTrigger:   return loc(@"语音 (按住 Fn+Option)", @"Voice (Hold Fn+Option)");
         case GPButtonRightTrigger:  return loc(@"提交 (Enter)",        @"Submit (Enter)");
         case GPButtonLeftThumbstick:  return loc(@"左键点击 (L3)",    @"Left Click (L3)");
         case GPButtonRightThumbstick: return loc(@"右键点击 (R3)",   @"Right Click (R3)");
@@ -284,16 +459,6 @@ static NSString *l1LabelFor(GPButton btn) {
     }
 }
 
-static NSString *r1LabelFor(GPButton btn) {
-    switch (btn) {
-        case GPButtonDpadUp:    return loc(@"R+↑ → 调度中心 (Ctrl+↑)",   @"R+↑ → Mission Control (Ctrl+↑)");
-        case GPButtonDpadDown:  return loc(@"R+↓ → 应用窗口 (Ctrl+↓)",   @"R+↓ → App Windows (Ctrl+↓)");
-        case GPButtonDpadLeft:  return loc(@"R+← → 上一桌面 (Ctrl+←)",   @"R+← → Prev Desktop (Ctrl+←)");
-        case GPButtonDpadRight: return loc(@"R+→ → 下一桌面 (Ctrl+→)",   @"R+→ → Next Desktop (Ctrl+→)");
-        default: return @"";
-    }
-}
-
 // MARK: - GamepadRunner
 
 @interface GamepadRunner : NSObject
@@ -306,7 +471,6 @@ static NSString *r1LabelFor(GPButton btn) {
 - (void)handleButton:(GPButton)button pressed:(BOOL)pressed;
 - (void)fireBaseAction:(GPButton)button;
 - (void)fireL1Action:(GPButton)button;
-- (void)fireR1Action:(GPButton)button;
 - (void)fireStickyTabWithShift:(BOOL)shift;
 - (void)startRepeat:(GPButton)button;
 - (void)releaseStickyModifiers;
@@ -322,8 +486,7 @@ static NSString *r1LabelFor(GPButton btn) {
     NSTimer *_pollTimer, *_repeatTimer;
     NSMutableSet<NSString *> *_stickyModsHeld;
     NSMutableDictionary<NSNumber *, NSNumber *> *_heldRepeats;
-    BOOL _l1Held, _r1Held, _r1WasTap, _leftTriggerPressed, _rightTriggerPressed;
-    CFAbsoluteTime _r1PressTime;
+    BOOL _l1Held, _leftTriggerPressed, _rightTriggerPressed;
     BOOL _l1StickLeftActive, _l1StickRightActive;
 }
 
@@ -332,7 +495,6 @@ static NSString *r1LabelFor(GPButton btn) {
     if (self) {
         _stickyModsHeld = [NSMutableSet set];
         _heldRepeats = [NSMutableDictionary dictionary];
-        _r1Held = NO; _r1WasTap = NO; _r1PressTime = 0;
     }
     return self;
 }
@@ -469,44 +631,34 @@ static NSString *r1LabelFor(GPButton btn) {
     if (button == GPButtonLeftShoulder) {
         _l1Held = pressed;
         if (!pressed) {
-            if (!_r1Held) { [_heldRepeats removeAllObjects]; }
-            if (_repeatTimer && !_r1Held) { [_repeatTimer invalidate]; _repeatTimer = nil; }
+            [_heldRepeats removeAllObjects];
+            if (_repeatTimer) { [_repeatTimer invalidate]; _repeatTimer = nil; }
             [self releaseStickyModifiers];
         }
         return;
     }
 
     if (button == GPButtonRightShoulder) {
-        if (pressed) {
-            _r1Held = YES;
-            _r1WasTap = YES;
-            _r1PressTime = CFAbsoluteTimeGetCurrent();
-        } else {
-            if (_r1WasTap && (CFAbsoluteTimeGetCurrent() - _r1PressTime) < 0.25) {
-                postKeystrokeKeyMods(@"tab", @[@"shift"]);
-            }
-            _r1Held = NO;
-            _r1WasTap = NO;
-            if (!_l1Held) { [_heldRepeats removeAllObjects]; }
-            if (_repeatTimer && !_l1Held) { [_repeatTimer invalidate]; _repeatTimer = nil; }
-        }
+        // R has been retired as a layer/modifier per user request. D-pad now
+        // emits Ctrl+arrow directly, so pressing R does nothing.
         return;
     }
 
     if (pressed) {
         if (button == GPButtonLeftTrigger) {
-            [self toggleVoiceInput];
+            [self startVoiceInput];
             return;
         }
-        if (_r1Held) {
-            _r1WasTap = NO;
-            [self fireR1Action:button];
-        } else if (_l1Held) {
+        if (_l1Held) {
             [self fireL1Action:button];
         } else {
             [self fireBaseAction:button];
         }
     } else {
+        if (button == GPButtonLeftTrigger) {
+            [self stopVoiceInput];
+            return;
+        }
         [_heldRepeats removeObjectForKey:@(button)];
         if (_heldRepeats.count == 0) { [_repeatTimer invalidate]; _repeatTimer = nil; }
     }
@@ -519,11 +671,11 @@ static NSString *r1LabelFor(GPButton btn) {
         case GPButtonB:      postKeystrokeV(@"escape"); break;
         case GPButtonX:      postKeystrokeKeyMods(@"c", @[@"control"]); break;
         case GPButtonY:      postKeystrokeKeyMods(@"v", @[@"command"]); break;
-        case GPButtonDpadUp:    postKeystrokeV(@"upArrow"); [self startRepeat:button]; break;
-        case GPButtonDpadDown:  postKeystrokeV(@"downArrow"); [self startRepeat:button]; break;
-        case GPButtonDpadLeft:  postKeystrokeV(@"leftArrow"); [self startRepeat:button]; break;
-        case GPButtonDpadRight: postKeystrokeV(@"rightArrow"); [self startRepeat:button]; break;
-        case GPButtonLeftTrigger:   break; // handled by toggleVoiceInput in handleButton:
+        case GPButtonDpadUp:    launchMissionControl(NO);  break;
+        case GPButtonDpadDown:  launchMissionControl(YES); break;
+        case GPButtonDpadLeft:  switchSpace(-1); break;
+        case GPButtonDpadRight: switchSpace( 1); break;
+        case GPButtonLeftTrigger:   break; // handled by start/stopVoiceInput in handleButton:
         case GPButtonRightTrigger:  postKeystrokeV(@"return"); break;
         case GPButtonLeftThumbstick:  postMouseClick(kCGMouseButtonLeft); break;
         case GPButtonRightThumbstick: postMouseClick(kCGMouseButtonRight); break;
@@ -547,22 +699,6 @@ static NSString *r1LabelFor(GPButton btn) {
         case GPButtonDpadDown:  postKeystrokeKeyMods(@"t", @[@"command"]); break;
         case GPButtonLeftThumbstick:  postMouseClick(kCGMouseButtonLeft); break;
         case GPButtonRightThumbstick: postMouseClick(kCGMouseButtonRight); break;
-        default: break;
-    }
-}
-
-- (void)fireR1Action:(GPButton)button {
-    NSString *label = r1LabelFor(button);
-    if (label.length) VLog(@"[gamepad-cli] %@", label);
-    switch (button) {
-        case GPButtonDpadUp:    postKeystrokeKeyMods(@"upArrow", @[@"control"]);
-            [self startRepeat:button]; break;
-        case GPButtonDpadDown:  postKeystrokeKeyMods(@"downArrow", @[@"control"]);
-            [self startRepeat:button]; break;
-        case GPButtonDpadLeft:  postKeystrokeKeyMods(@"leftArrow", @[@"control"]);
-            [self startRepeat:button]; break;
-        case GPButtonDpadRight: postKeystrokeKeyMods(@"rightArrow", @[@"control"]);
-            [self startRepeat:button]; break;
         default: break;
     }
 }
@@ -593,35 +729,45 @@ static NSString *r1LabelFor(GPButton btn) {
     [_stickyModsHeld removeAllObjects];
 }
 
-- (void)toggleVoiceInput {
-    // Simulate real keyboard: press Option first, then Control while Option held.
-    // Each modifier gets its own kCGEventFlagsChanged with the correct physical keycode
-    // and cumulative flags. A 200ms hold simulates a natural long-press.
+- (void)startVoiceInput {
+    // Press-and-hold Fn + left Option. Real Mac dictation shortcut requires the
+    // Fn flag (kCGEventFlagMaskSecondaryFn) alongside the Option modifier.
+    CGKeyCode fnKC  = 0x3F; // kVK_Function
     CGKeyCode optKC = modifierKeyCode(@"option");
-    CGKeyCode ctrlKC = modifierKeyCode(@"control");
+
+    CGEventRef fnDown = CGEventCreateKeyboardEvent(NULL, fnKC, true);
+    CGEventSetType(fnDown, kCGEventFlagsChanged);
+    CGEventSetFlags(fnDown, kCGEventFlagMaskSecondaryFn);
+    CGEventPost(kCGHIDEventTap, fnDown);
+    CFRelease(fnDown);
 
     CGEventRef optDown = CGEventCreateKeyboardEvent(NULL, optKC, true);
     CGEventSetType(optDown, kCGEventFlagsChanged);
-    CGEventSetFlags(optDown, kCGEventFlagMaskAlternate);
+    CGEventSetFlags(optDown, kCGEventFlagMaskSecondaryFn | kCGEventFlagMaskAlternate);
     CGEventPost(kCGHIDEventTap, optDown);
     CFRelease(optDown);
 
-    CGEventRef ctrlDown = CGEventCreateKeyboardEvent(NULL, ctrlKC, true);
-    CGEventSetType(ctrlDown, kCGEventFlagsChanged);
-    CGEventSetFlags(ctrlDown, kCGEventFlagMaskAlternate | kCGEventFlagMaskControl);
-    CGEventPost(kCGHIDEventTap, ctrlDown);
-    CFRelease(ctrlDown);
+    VLog(@"[gamepad-cli] %@", loc(@"语音开始 (按住 Fn+Option)", @"Voice start (Hold Fn+Option)"));
+}
 
-    VLog(@"[gamepad-cli] %@", loc(@"语音切换 (Option+Ctrl)", @"Voice toggle (Option+Ctrl)"));
+- (void)stopVoiceInput {
+    // Release Option first, then Fn — mirror what the OS sees from a real release.
+    CGKeyCode fnKC  = 0x3F;
+    CGKeyCode optKC = modifierKeyCode(@"option");
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        CGEventRef up = CGEventCreateKeyboardEvent(NULL, 0, false);
-        CGEventSetType(up, kCGEventFlagsChanged);
-        CGEventSetFlags(up, 0);
-        CGEventPost(kCGHIDEventTap, up);
-        CFRelease(up);
-    });
+    CGEventRef optUp = CGEventCreateKeyboardEvent(NULL, optKC, false);
+    CGEventSetType(optUp, kCGEventFlagsChanged);
+    CGEventSetFlags(optUp, kCGEventFlagMaskSecondaryFn);
+    CGEventPost(kCGHIDEventTap, optUp);
+    CFRelease(optUp);
+
+    CGEventRef fnUp = CGEventCreateKeyboardEvent(NULL, fnKC, false);
+    CGEventSetType(fnUp, kCGEventFlagsChanged);
+    CGEventSetFlags(fnUp, 0);
+    CGEventPost(kCGHIDEventTap, fnUp);
+    CFRelease(fnUp);
+
+    VLog(@"[gamepad-cli] %@", loc(@"语音结束 (松开输入)", @"Voice end (Release to commit)"));
 }
 
 - (void)tickRepeat {
@@ -633,15 +779,8 @@ static NSString *r1LabelFor(GPButton btn) {
         double threshold = (elapsed < 0.42) ? 0.4 : 0.02;
         if (elapsed >= threshold) {
             GPButton btn = (GPButton)[key integerValue];
-            if (_r1Held) {
-                [self fireR1Action:btn];
-            } else if (_l1Held) {
+            if (_l1Held) {
                 [self fireL1Action:btn];
-            } else {
-                if (btn == GPButtonDpadUp) postKeystrokeV(@"upArrow");
-                else if (btn == GPButtonDpadDown) postKeystrokeV(@"downArrow");
-                else if (btn == GPButtonDpadLeft) postKeystrokeV(@"leftArrow");
-                else if (btn == GPButtonDpadRight) postKeystrokeV(@"rightArrow");
             }
             _heldRepeats[key] = @(now);
         }
@@ -701,34 +840,28 @@ static NSString *r1LabelFor(GPButton btn) {
             [NSString stringWithFormat:@"  %@: %@", statusHdr, status],
             @"",
             @"  A: 确认 (Enter)      B: 取消 (Escape)    X: 中断 (Ctrl+C)",
-            @"  Y: 粘贴 (Cmd+V)      十字键: 方向键",
+            @"  Y: 粘贴 (Cmd+V)      L2: 语音 (按住 Fn+Option)",
+            @"  D-pad: 桌面/调度 (滑动切换)",
             @"  L+←→: 标签切换       L+Y: 复制 (Cmd+C)",
             @"  L+B: 删除            L+↑: 关闭标签 (Cmd+W)",
             @"  L+↓: 新建标签        L3: 左键点击",
             @"  R3: 右键点击          +: /   -: /清空",
             @"  左摇杆: 滚轮          右摇杆: 鼠标光标",
             @"  L+左摇杆←→: 应用切换",
-            @"  ——— 系统层 (R) ———",
-            @"  R+→: 下一桌面        R+←: 上一桌面",
-            @"  R+↑: 调度中心        R+↓: 应用窗口",
-            @"  R 点按: Shift+Tab",
         ];
     } else {
         rows = @[
             [NSString stringWithFormat:@"  %@: %@", statusHdr, status],
             @"",
             @"  A: Accept (Enter)   B: Cancel (Escape)  X: Interrupt (Ctrl+C)",
-            @"  Y: Paste (Cmd+V)    D-pad: Arrow Keys",
+            @"  Y: Paste (Cmd+V)    L2: Voice (Hold Fn+Option)",
+            @"  D-pad: Spaces/Mission Control",
             @"  L+←→: Tab Switch    L+Y: Copy (Cmd+C)",
             @"  L+B: Delete         L+↑: Close Tab (Cmd+W)",
             @"  L+↓: New Tab        L3: Left Click",
             @"  R3: Right Click       +: /   -: /clear",
             @"  Left Stick: Scroll   Right Stick: Cursor",
             @"  L+Left Stick←→: App Switch",
-            @"  --- System Layer (R) ---",
-            @"  R+→: Next Desktop   R+←: Prev Desktop",
-            @"  R+↑: Mission Control R+↓: App Windows",
-            @"  R tap: Shift+Tab",
         ];
     }
 
@@ -779,6 +912,12 @@ int main(int argc, char *argv[]) {
 
         // Check accessibility permission
         checkAccessibilityPermission();
+
+        // Defensive: drop any modifier flags that may have been left held
+        // by a previous (crashed) gamepad-cli invocation. Otherwise the
+        // system thinks Ctrl/Cmd/Option is still down and turns left clicks
+        // into right clicks, etc.
+        releaseAllModifiers();
 
         // Signal handlers
         signal(SIGINT, SIG_IGN);
