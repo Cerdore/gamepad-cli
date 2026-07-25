@@ -430,11 +430,11 @@ static NSString *labelFor(GPButton btn) {
         case GPButtonB:      return loc(@"取消 (Escape)",       @"Cancel (Escape)");
         case GPButtonX:      return loc(@"中断 (Ctrl+C)",       @"Interrupt (Ctrl+C)");
         case GPButtonY:      return loc(@"粘贴 (Cmd+V)",        @"Paste (Cmd+V)");
-        case GPButtonDpadUp:    return loc(@"调度中心 (Mission Control)",  @"Mission Control");
-        case GPButtonDpadDown:  return loc(@"应用窗口 (App Exposé)",  @"App Windows (Exposé)");
-        case GPButtonDpadLeft:  return loc(@"上一桌面",  @"Prev Desktop");
-        case GPButtonDpadRight: return loc(@"下一桌面",  @"Next Desktop");
-        case GPButtonRightShoulder: return loc(@"R (未启用)", @"R (disabled)");
+        case GPButtonDpadUp:    return loc(@"上方向键 (↑)",         @"Arrow Up (↑)");
+        case GPButtonDpadDown:  return loc(@"下方向键 (↓)",         @"Arrow Down (↓)");
+        case GPButtonDpadLeft:  return loc(@"左方向键 (←)",         @"Arrow Left (←)");
+        case GPButtonDpadRight: return loc(@"右方向键 (→)",         @"Arrow Right (→)");
+        case GPButtonRightShoulder: return loc(@"R (桌面/调度层)", @"R (Space/MC Layer)");
         case GPButtonLeftTrigger:   return loc(@"语音 (按住 Fn+Option)", @"Voice (Hold Fn+Option)");
         case GPButtonRightTrigger:  return loc(@"提交 (Enter)",        @"Submit (Enter)");
         case GPButtonLeftThumbstick:  return loc(@"左键点击 (L3)",    @"Left Click (L3)");
@@ -455,6 +455,16 @@ static NSString *l1LabelFor(GPButton btn) {
         case GPButtonDpadDown:  return loc(@"L+↓ → 新建标签 (Cmd+T)",  @"L+↓ → New Tab (Cmd+T)");
         case GPButtonLeftThumbstick:  return loc(@"L+L3 → 左键点击",     @"L+L3 → Left Click");
         case GPButtonRightThumbstick: return loc(@"L+R3 → 右键点击",     @"L+R3 → Right Click");
+        default: return @"";
+    }
+}
+
+static NSString *rLabelFor(GPButton btn) {
+    switch (btn) {
+        case GPButtonDpadUp:    return loc(@"R+↑ → 调度中心 (Mission Control)", @"R+↑ → Mission Control");
+        case GPButtonDpadDown:  return loc(@"R+↓ → 应用窗口 (App Exposé)",  @"R+↓ → App Windows (Exposé)");
+        case GPButtonDpadLeft:  return loc(@"R+← → 上一桌面",  @"R+← → Prev Desktop");
+        case GPButtonDpadRight: return loc(@"R+→ → 下一桌面",  @"R+→ → Next Desktop");
         default: return @"";
     }
 }
@@ -486,7 +496,7 @@ static NSString *l1LabelFor(GPButton btn) {
     NSTimer *_pollTimer, *_repeatTimer;
     NSMutableSet<NSString *> *_stickyModsHeld;
     NSMutableDictionary<NSNumber *, NSNumber *> *_heldRepeats;
-    BOOL _l1Held, _leftTriggerPressed, _rightTriggerPressed;
+    BOOL _l1Held, _rHeld, _leftTriggerPressed, _rightTriggerPressed;
     BOOL _l1StickLeftActive, _l1StickRightActive;
 }
 
@@ -639,8 +649,11 @@ static NSString *l1LabelFor(GPButton btn) {
     }
 
     if (button == GPButtonRightShoulder) {
-        // R has been retired as a layer/modifier per user request. D-pad now
-        // emits Ctrl+arrow directly, so pressing R does nothing.
+        _rHeld = pressed;
+        if (!pressed) {
+            [_heldRepeats removeAllObjects];
+            if (_repeatTimer) { [_repeatTimer invalidate]; _repeatTimer = nil; }
+        }
         return;
     }
 
@@ -651,6 +664,8 @@ static NSString *l1LabelFor(GPButton btn) {
         }
         if (_l1Held) {
             [self fireL1Action:button];
+        } else if (_rHeld) {
+            [self fireRAction:button];
         } else {
             [self fireBaseAction:button];
         }
@@ -671,10 +686,10 @@ static NSString *l1LabelFor(GPButton btn) {
         case GPButtonB:      postKeystrokeV(@"escape"); break;
         case GPButtonX:      postKeystrokeKeyMods(@"c", @[@"control"]); break;
         case GPButtonY:      postKeystrokeKeyMods(@"v", @[@"command"]); break;
-        case GPButtonDpadUp:    launchMissionControl(NO);  break;
-        case GPButtonDpadDown:  launchMissionControl(YES); break;
-        case GPButtonDpadLeft:  switchSpace(-1); break;
-        case GPButtonDpadRight: switchSpace( 1); break;
+        case GPButtonDpadUp:    postKeystrokeV(@"upArrow"); [self startRepeat:button]; break;
+        case GPButtonDpadDown:  postKeystrokeV(@"downArrow"); [self startRepeat:button]; break;
+        case GPButtonDpadLeft:  postKeystrokeV(@"leftArrow"); [self startRepeat:button]; break;
+        case GPButtonDpadRight: postKeystrokeV(@"rightArrow"); [self startRepeat:button]; break;
         case GPButtonLeftTrigger:   break; // handled by start/stopVoiceInput in handleButton:
         case GPButtonRightTrigger:  postKeystrokeV(@"return"); break;
         case GPButtonLeftThumbstick:  postMouseClick(kCGMouseButtonLeft); break;
@@ -699,6 +714,18 @@ static NSString *l1LabelFor(GPButton btn) {
         case GPButtonDpadDown:  postKeystrokeKeyMods(@"t", @[@"command"]); break;
         case GPButtonLeftThumbstick:  postMouseClick(kCGMouseButtonLeft); break;
         case GPButtonRightThumbstick: postMouseClick(kCGMouseButtonRight); break;
+        default: break;
+    }
+}
+
+- (void)fireRAction:(GPButton)button {
+    NSString *label = rLabelFor(button);
+    if (label.length) VLog(@"[gamepad-cli] %@", label);
+    switch (button) {
+        case GPButtonDpadUp:    launchMissionControl(NO);  break;
+        case GPButtonDpadDown:  launchMissionControl(YES); break;
+        case GPButtonDpadLeft:  switchSpace(-1); break;
+        case GPButtonDpadRight: switchSpace( 1); break;
         default: break;
     }
 }
@@ -781,6 +808,10 @@ static NSString *l1LabelFor(GPButton btn) {
             GPButton btn = (GPButton)[key integerValue];
             if (_l1Held) {
                 [self fireL1Action:btn];
+            } else if (_rHeld) {
+                // R layer actions are one-shot (spaces/MC), no repeat needed
+            } else {
+                [self fireBaseAction:btn];
             }
             _heldRepeats[key] = @(now);
         }
@@ -841,11 +872,13 @@ static NSString *l1LabelFor(GPButton btn) {
             @"",
             @"  A: 确认 (Enter)      B: 取消 (Escape)    X: 中断 (Ctrl+C)",
             @"  Y: 粘贴 (Cmd+V)      L2: 语音 (按住 Fn+Option)",
-            @"  D-pad: 桌面/调度 (滑动切换)",
-            @"  L+←→: 标签切换       L+Y: 复制 (Cmd+C)",
-            @"  L+B: 删除            L+↑: 关闭标签 (Cmd+W)",
-            @"  L+↓: 新建标签        L3: 左键点击",
-            @"  R3: 右键点击          +: /   -: /清空",
+            @"  D-pad: 方向键 (↑↓←→)",
+            @"  L+←→: 标签切换 (Cmd+Shift+[/])",
+            @"  L+Y: 复制 (Cmd+C)    L+B: 删除 (Delete)",
+            @"  L+↑: 关闭标签 (Cmd+W)  L+↓: 新建标签 (Cmd+T)",
+            @"  R+↑↓: 调度中心/窗口   R+←→: 桌面切换",
+            @"  L3: 左键点击          R3: 右键点击",
+            @"  +: /                 -: /清空",
             @"  左摇杆: 滚轮          右摇杆: 鼠标光标",
             @"  L+左摇杆←→: 应用切换",
         ];
@@ -855,11 +888,13 @@ static NSString *l1LabelFor(GPButton btn) {
             @"",
             @"  A: Accept (Enter)   B: Cancel (Escape)  X: Interrupt (Ctrl+C)",
             @"  Y: Paste (Cmd+V)    L2: Voice (Hold Fn+Option)",
-            @"  D-pad: Spaces/Mission Control",
-            @"  L+←→: Tab Switch    L+Y: Copy (Cmd+C)",
-            @"  L+B: Delete         L+↑: Close Tab (Cmd+W)",
-            @"  L+↓: New Tab        L3: Left Click",
-            @"  R3: Right Click       +: /   -: /clear",
+            @"  D-pad: Arrow Keys (↑↓←→)",
+            @"  L+←→: Tab Switch (Cmd+Shift+[/])",
+            @"  L+Y: Copy (Cmd+C)   L+B: Delete",
+            @"  L+↑: Close Tab (Cmd+W)  L+↓: New Tab (Cmd+T)",
+            @"  R+↑↓: Mission Ctl/App Win  R+←→: Desktop Switch",
+            @"  L3: Left Click       R3: Right Click",
+            @"  +: /                 -: /clear",
             @"  Left Stick: Scroll   Right Stick: Cursor",
             @"  L+Left Stick←→: App Switch",
         ];
